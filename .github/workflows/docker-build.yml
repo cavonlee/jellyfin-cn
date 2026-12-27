@@ -6,6 +6,12 @@ on:
       - main
       - master
   workflow_dispatch:
+  schedule:
+    # 每天 03:17 UTC（北京时间 11:17）检查上游最新稳定版，有新版且尚未构建时自动构建
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -14,28 +20,45 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Get latest Jellyfin version
-        id: get_version
+      - name: Resolve latest Jellyfin version and LinuxServer base tag
+        id: resolve
         run: |
-          VERSION=$(curl -s https://api.github.com/repos/jellyfin/jellyfin/releases/latest | jq -r '.tag_name' | sed 's/^v//')
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "使用版本: $VERSION"
+          set -euo pipefail
+          VERSION=$(curl -fsSL https://api.github.com/repos/jellyfin/jellyfin/releases/latest | jq -r '.tag_name' | sed 's/^v//')
+          if [ -z "$VERSION" ] || [ "$VERSION" = "null" ]; then echo "::error::无法获取上游最新 Jellyfin 版本"; exit 1; fi
+          echo "使用上游最新稳定版: $VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          # LinuxServer 的正式 tag 现在形如 12.4ubu2604-ls65，不再有单纯的 12.4；自动选最新匹配的构建 tag
+          curl -fsSL "https://hub.docker.com/v2/repositories/linuxserver/jellyfin/tags?page_size=100&ordering=last_updated" -o /tmp/lsio-tags.json
+          LSIO_TAG=$(jq -r '.results[].name' /tmp/lsio-tags.json | grep -E "^${VERSION//./\\.}ubu[0-9]+-ls[0-9]+$" | head -n 1 || true)
+          if [ -z "$LSIO_TAG" ]; then echo "::error::LinuxServer 尚无 $VERSION 对应的稳定版镜像 tag，等下一次定时检查"; exit 1; fi
+          echo "使用基础镜像: lscr.io/linuxserver/jellyfin:$LSIO_TAG"
+          echo "LSIO_TAG=$LSIO_TAG" >> "$GITHUB_ENV"
+          # 已经存在 cavon/jellyfin:$VERSION 就不重复构建（定时任务幂等，仅首次有新版本时推送）
+          STATUS=$(curl -s -o /tmp/existing-tag.json -w '%{http_code}' "https://hub.docker.com/v2/repositories/cavon/jellyfin/tags/$VERSION")
+          if [ "$STATUS" = "200" ]; then BUILD_NEEDED=false; else BUILD_NEEDED=true; fi
+          echo "BUILD_NEEDED=$BUILD_NEEDED" >> "$GITHUB_ENV"
+          echo "是否需要构建: $BUILD_NEEDED (Docker Hub tag 状态码 $STATUS)"
 
       - name: Set up Docker Buildx
+        if: env.BUILD_NEEDED == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Login to Docker Hub
+        if: env.BUILD_NEEDED == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Build and push
+        if: env.BUILD_NEEDED == 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
-          build-args: JELLYFIN_VERSION=${{ env.VERSION }}
+          build-args: |
+            JELLYFIN_VERSION=${{ env.LSIO_TAG }}
           platforms: linux/amd64
           tags: |
             cavon/jellyfin:${{ env.VERSION }}
